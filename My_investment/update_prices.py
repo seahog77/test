@@ -80,6 +80,23 @@ def yf_price(symbol: str):
         return None
 
 
+def fdr_price(code: str):
+    """한국 종목 현재가 (네이버/야후 실패 시 FinanceDataReader)."""
+    code = str(code).strip()
+    if re.fullmatch(r"\d+(\.0+)?", code):
+        code = str(int(float(code))).zfill(6)
+    try:
+        import FinanceDataReader as fdr
+
+        df = fdr.DataReader(code)
+        if df is None or df.empty:
+            return None
+        col = "Close" if "Close" in df.columns else df.columns[-1]
+        return float(df[col].iloc[-1])
+    except Exception:
+        return None
+
+
 def get_fx():
     px = yf_price("USDKRW=X")
     if px:
@@ -181,6 +198,8 @@ def update_workbook(file_path: Path):
                 px = naver_price(str(tic))
                 if px is None:
                     px = yf_price(to_yf(tic, country))
+                if px is None:
+                    px = fdr_price(str(tic))
                 if px is not None:
                     ws.cell(r, 9).value = px  # I 원화
                     ws.cell(r, 9).number_format = "#,##0.##"
