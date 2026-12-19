@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>코스피 대표 50 모의투자</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2310140f'/><path d='M6 22 L13 14 L18 18 L26 8' fill='none' stroke='%23d7b56d' stroke-width='3'/></svg>" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR:wght@400;500;600;700&family=IBM+Plex+Sans:wght@500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <p class="eyebrow">PAPER TRADING</p>
+          <h1>코스피 대표 50 모의투자</h1>
+          <p class="sub" id="metaLine">최근 1년 일봉 종가로 하루씩 진행합니다.</p>
+        </div>
+        <div class="day-controls">
+          <div class="date-card">
+            <span>현재 거래일</span>
+            <strong id="currentDate">-</strong>
+            <em id="dayProgress">1 / 244일</em>
+          </div>
+          <button class="btn primary" id="nextDayBtn" type="button">하루 넘기기</button>
+          <button class="btn ghost" id="resetBtn" type="button">처음부터</button>
+        </div>
+      </header>
+
+      <section class="stats" id="stats">
+        <article>
+          <span>투자 원금</span>
+          <strong id="statInitial">1억 원</strong>
+        </article>
+        <article>
+          <span>현금</span>
+          <strong id="statCash">-</strong>
+        </article>
+        <article>
+          <span>주식 평가액</span>
+          <strong id="statEquity">-</strong>
+        </article>
+        <article>
+          <span>총자산</span>
+          <strong id="statTotal">-</strong>
+        </article>
+        <article>
+          <span>수익률</span>
+          <strong id="statReturn">-</strong>
+        </article>
+        <article>
+          <span>코스피 대비</span>
+          <strong id="statVsKospi">-</strong>
+        </article>
+      </section>
+
+      <main class="layout">
+        <section class="panel stocks-panel">
+          <div class="panel-head">
+            <h2>종목</h2>
+            <input id="searchInput" type="search" placeholder="종목명 또는 코드 검색" />
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>종목</th>
+                  <th>종가</th>
+                  <th>등락</th>
+                  <th>보유</th>
+                </tr>
+              </thead>
+              <tbody id="stockRows"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel trade-panel">
+          <div class="panel-head">
+            <h2 id="selectedName">종목을 선택하세요</h2>
+            <p id="selectedMeta" class="muted">왼쪽 목록에서 종목을 고르면 차트와 주문이 열립니다.</p>
+          </div>
+          <canvas id="priceChart" width="720" height="260" aria-label="선택 종목 종가 차트"></canvas>
+          <div class="ohlc" id="ohlcBox"></div>
+          <form class="order-form" id="orderForm">
+            <label>
+              수량
+              <input id="qtyInput" type="number" min="1" step="1" value="1" />
+            </label>
+            <div class="quick-qty">
+              <button type="button" data-qty="10">10주</button>
+              <button type="button" data-qty="50">50주</button>
+              <button type="button" data-qty="100">100주</button>
+              <button type="button" id="maxBuyBtn">최대 매수</button>
+            </div>
+            <p class="order-preview" id="orderPreview">주문 금액을 확인하세요.</p>
+            <div class="order-actions">
+              <button class="btn buy" id="buyBtn" type="button">매수</button>
+              <button class="btn sell" id="sellBtn" type="button">매도</button>
+            </div>
+            <p class="hint">체결가는 당일 종가입니다. 미래 가격은 하루를 넘긴 뒤에만 보입니다.</p>
+            <p class="message" id="orderMessage" role="status"></p>
+          </form>
+        </section>
+      </main>
+
+      <section class="bottom-grid">
+        <section class="panel">
+          <div class="panel-head">
+            <h2>보유 종목</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>종목</th>
+                  <th>수량</th>
+                  <th>평단</th>
+                  <th>평가액</th>
+                  <th>손익</th>
+                </tr>
+              </thead>
+              <tbody id="holdingRows"></tbody>
+            </table>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-head">
+            <h2>매매 기록</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>일자</th>
+                  <th>구분</th>
+                  <th>종목</th>
+                  <th>수량</th>
+                  <th>금액</th>
+                </tr>
+              </thead>
+              <tbody id="tradeRows"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+    </div>
+
+    <div class="modal hidden" id="endModal" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <p class="eyebrow">시즌 종료</p>
+        <h2>1년 모의투자가 끝났습니다</h2>
+        <p id="endSummary"></p>
+        <button class="btn primary" id="endResetBtn" type="button">다시 시작</button>
+      </div>
+    </div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>
