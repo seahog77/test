@@ -3,8 +3,8 @@
 You are a Cloud Agent. Run the daily portfolio pipeline and persist Excel updates.
 
 ## Workbooks
-- MAIN: `investment_1205.xlsx`
-- W: `investment_0723_W.xlsx` (unchanged name)
+- MAIN: `investment_1225.xlsx`
+- W: `investment_1228_W.xlsx`
 
 ## Steps
 1. Ensure deps: `pip install -q openpyxl pandas yfinance requests python-dotenv finance-datareader`
