@@ -121,6 +121,9 @@ def load_holdings(path: Path, src: str):
         is_cash = tic_s == "현금" or any(
             k in name_s for k in ("예금", "예수금", "CMA", "MMF", "현금성", "새마을")
         )
+        # 수량 빈칸/0은 미보유. 이전 파일 수량·평단으로 채우지 않음.
+        if not is_cash and q <= 0:
+            continue
 
         if not isinstance(val, (int, float)) or val <= 0:
             # openpyxl 저장 후 data_only 캐시가 비면 K/I 수식이 숫자로 안 나옴.
@@ -131,10 +134,8 @@ def load_holdings(path: Path, src: str):
                 ip = float(i or 0)
                 jp = float(j or 0)
                 val = ip * q + jp * float(fx) * q
-                # 미국 종목만 J가 있고 I가 비는 경우 등은 위에서 처리.
-                # 그래도 0이면 G/H 원가 쪽으로 한 번 더 시도(현금성).
-                if val <= 0 and g is not None:
-                    val = g * (q if q else 1.0)
+                if val <= 0 and g is not None and q > 0:
+                    val = g * q
 
         cost = 0.0
         if g is not None:
