@@ -2,7 +2,7 @@
 """
 매일 포트폴리오 리포트 파이프라인
 
-1) investment_1205.xlsx / investment_0723_W.xlsx 시세·금액순·배당 갱신
+1) investment_1225.xlsx / investment_1228_W.xlsx 시세·금액순·배당 갱신
 2) 통합 포트폴리오 분석 → 텔레그램
 3) 미국/한국 매수신호 TOP10 → 텔레그램
 4) 주요 경제뉴스 → 텔레그램
@@ -39,8 +39,8 @@ def resolve_top_n(requested: int) -> int:
 
 safe_reconfigure_stdio()
 BASE = app_dir()
-MAIN_XLSX = BASE / "investment_1205.xlsx"
-W_XLSX = BASE / "investment_0723_W.xlsx"
+MAIN_XLSX = BASE / "investment_1225.xlsx"
+W_XLSX = BASE / "investment_1228_W.xlsx"
 
 
 def run_step(title: str, argv: list[str]) -> None:
