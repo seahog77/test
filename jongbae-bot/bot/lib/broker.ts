@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import type { HostKvApi } from "@grok/agent-sdk/kv";
-import { MAX_BUDGET_KRW } from "./config.js";
+import { kst, MAX_BUDGET_KRW } from "./config.js";
 
 export class TossError extends Error {
   constructor(
@@ -62,6 +62,8 @@ export interface Broker extends Market {
   buyingPower(): Promise<number>;
   sellable(symbol: string): Promise<number>;
   createOrder(req: OrderRequest): Promise<string>;
+  /** Ids of orders that look like `req`, placed around `since`. */
+  findOrders(req: OrderRequest, since: number): Promise<string[]>;
   getOrder(id: string): Promise<OrderView>;
   cancelOrder(id: string): Promise<void>;
   createOco(req: OcoRequest): Promise<string>;
@@ -293,6 +295,34 @@ export class TossBroker implements Broker {
     return r.orderId;
   }
 
+  async findOrders(req: OrderRequest, since: number): Promise<string[]> {
+    const date = kst(since).date;
+    const ids: string[] = [];
+    for (const status of ["OPEN", "CLOSED"]) {
+      let cursor: string | null = null;
+      do {
+        const q = new URLSearchParams({ status, symbol: req.symbol, from: date, to: date, limit: "100" });
+        if (cursor) q.set("cursor", cursor);
+        const page = await this.request("GET", `/api/v1/orders?${q}`, { account: true });
+        for (const o of page.orders ?? []) {
+          const at = Date.parse(o.orderedAt);
+          if (
+            o.side === req.side &&
+            o.orderType === req.orderType &&
+            Number(o.quantity) === req.quantity &&
+            (req.orderType !== "LIMIT" || Number(o.price) === req.price) &&
+            at >= since - 60_000 &&
+            at <= since + 5 * 60_000
+          ) {
+            ids.push(o.orderId);
+          }
+        }
+        cursor = status === "CLOSED" && page.hasNext ? page.nextCursor : null;
+      } while (cursor);
+    }
+    return [...new Set(ids)];
+  }
+
   async getOrder(id: string): Promise<OrderView> {
     const r = await this.request("GET", `/api/v1/orders/${encodeURIComponent(id)}`, { account: true });
     if (!OPEN.has(r.status) && !CLOSED.has(r.status)) {
@@ -400,6 +430,11 @@ export class PaperBroker implements Broker {
     book.orders[id] = { symbol: req.symbol, side: req.side, status: "FILLED", filled: req.quantity, avgPrice, open: false };
     await this.kv.put(PaperBroker.KEY, book);
     return id;
+  }
+
+  async findOrders(req: OrderRequest): Promise<string[]> {
+    const id = `paper-${req.clientOrderId}`;
+    return (await this.book()).orders[id] ? [id] : [];
   }
 
   async getOrder(id: string): Promise<OrderView> {

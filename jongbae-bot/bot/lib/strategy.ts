@@ -38,6 +38,7 @@ export type State = {
   sellFailures: number;
   lastQuote: (Quote & { seenAt: number }) | null;
   lastWatchHour: number | null;
+  pauseWarned?: boolean;
   events: { at: number; text: string }[];
 };
 
@@ -105,6 +106,7 @@ export function remaining(state: State): number {
 class Halt extends Error {}
 /** Another tick owns the lease, or trading was paused mid-tick. */
 class Yield extends Error {}
+class Paused extends Yield {}
 
 const LEASE_MS = 180_000;
 type LeaseValue = { until: number; owner: string };
@@ -169,7 +171,7 @@ class Tick {
     readonly s: State,
     private readonly now: number,
     private readonly lease: Lease,
-    private readonly paused: boolean,
+    private paused: boolean,
   ) {
     this.broker = guarded(d.brokerFor(s.mode), lease);
     this.id = planId(d.plan);
@@ -186,7 +188,7 @@ class Tick {
 
   /** Stop a normal tick that the user paused while it ran. */
   private async checkPause() {
-    if (!this.paused && (await this.d.kv.get(PAUSE_KEY))) throw new Yield();
+    if (!this.paused && (await this.d.kv.get(PAUSE_KEY))) throw new Paused();
   }
 
   private async log(text: string) {
@@ -227,6 +229,10 @@ class Tick {
     const { date } = kst(this.now);
     if (this.s.phase === "done" || this.s.phase === "halted") return;
     if (this.paused) return this.whilePaused();
+    if (this.s.pauseWarned) {
+      this.s.pauseWarned = false;
+      await this.save();
+    }
 
     if (this.s.phase === "watching") {
       if (date < this.plan.entryDate) return;
@@ -241,17 +247,22 @@ class Tick {
   }
 
   /** While paused, only wind down orders that were already sent. */
-  private async whilePaused() {
-    const unknown = this.s.orders.find((o) => o.open && !o.orderId);
-    if (unknown || (this.s.oco && !this.s.oco.id)) {
-      await this.halt("중지 전에 보낸 주문의 접수 여부를 알 수 없습니다.");
-    }
+  async whilePaused() {
+    this.paused = true;
     if (this.s.phase === "buying") return this.settleBuy();
     if (this.s.phase !== "holding") return;
-    for (const o of this.s.orders.filter((o) => o.side === "SELL" && o.open)) await this.sync(o);
-    const untouched = !this.s.orders.some((o) => o.side === "SELL");
-    if (untouched && !this.s.oco && this.s.ocoFailures < 3 && kst(this.now).date < this.s.exitDate!) {
-      await this.armOco((await this.quote()).price);
+
+    if (this.s.oco && !this.s.oco.id) await this.syncOco();
+    for (const o of this.s.orders.filter((o) => o.side === "SELL" && o.open)) {
+      if (!(await this.sync(o))) return;
+    }
+    if (this.s.oco || remaining(this.s) <= 0 || this.s.orders.some((o) => o.open)) return;
+
+    // Keep the resting protection on shares the bot still holds.
+    if (this.s.ocoFailures < 3) await this.armOco((await this.quote()).price);
+    if (!this.s.oco && !this.s.pauseWarned) {
+      this.s.pauseWarned = true;
+      await this.log(`중지 중입니다. 조건주문 없이 ${remaining(this.s)}주를 보유하고 있으니 토스증권 앱에서 확인하세요.`);
     }
   }
 
@@ -339,6 +350,14 @@ class Tick {
     };
     this.s.orders.push(order);
     await this.save();
+    if (await this.d.kv.get(PAUSE_KEY)) {
+      // Nothing was sent yet.
+      order.open = false;
+      order.status = "REFUSED";
+      if (o.side === "BUY") this.s.phase = "watching";
+      await this.save();
+      throw new Paused();
+    }
     try {
       order.orderId = await this.broker.createOrder(order.req!);
       order.status = "PENDING";
@@ -364,6 +383,10 @@ class Tick {
     if (!order.open) return true;
     if (!order.orderId) {
       if (!order.req) await this.halt("주문 정보가 없습니다.");
+      if (this.paused) {
+        if (!(await this.recover(order))) return false;
+        return this.sync(order);
+      }
       const late = order.side === "BUY" && this.now >= kstMs(this.plan.entryDate, RULES.cancelBuyAt);
       if (late || this.now - order.sentAt > RESEND_WINDOW_MS) {
         await this.halt(`${LABEL[order.reason]} 주문의 접수 여부를 알 수 없습니다.`);
@@ -394,6 +417,20 @@ class Tick {
       const pnl = (order.avgPrice - this.s.entryPrice!) * order.filled;
       await this.log(`${LABEL[order.reason]} 체결 ${order.filled}주 @ ${won(order.avgPrice)} (손익 ${won(pnl)}, 비용 제외)`);
     }
+    return true;
+  }
+
+  /** Find an unconfirmed order without sending anything. */
+  private async recover(order: Tracked): Promise<boolean> {
+    const tracked = new Set(this.s.orders.map((o) => o.orderId));
+    const found = (await this.broker.findOrders(order.req!, order.sentAt)).filter((id) => !tracked.has(id));
+    if (found.length > 1) await this.halt(`${LABEL[order.reason]} 주문과 같은 주문이 여러 건 있습니다.`);
+    if (!found.length) {
+      if (this.now - order.sentAt < RESEND_WINDOW_MS) return false;
+      await this.halt(`${LABEL[order.reason]} 주문의 접수 여부를 알 수 없습니다.`);
+    }
+    order.orderId = found[0];
+    await this.log(`${LABEL[order.reason]} 주문이 접수된 것을 확인했습니다.`);
     return true;
   }
 
@@ -535,6 +572,7 @@ class Tick {
     if (!(await this.syncOco())) return;
 
     for (const o of this.s.orders.filter((o) => o.side === "SELL" && o.open)) await this.sync(o);
+    await this.checkPause();
 
     if (remaining(this.s) <= 0) {
       if (!(await this.disarmOco())) return;
@@ -571,7 +609,10 @@ class Tick {
       for (const o of pending) {
         // Replace a stale OCO limit, or a gap sale once the position must go.
         const stale = o.reason === "oco" ? this.now - o.sentAt >= 60_000 : this.now - o.sentAt >= 2 * 60_000;
-        if (stale || (reason && o.reason === "gap")) await this.cancel(o);
+        if (stale || (reason && o.reason === "gap")) {
+          await this.checkPause();
+          await this.cancel(o);
+        }
       }
       if (pending.some((o) => o.open)) return;
       if (remaining(this.s) <= 0) return;
@@ -655,8 +696,14 @@ export async function tick(d: Deps): Promise<State | null> {
   try {
     const state = await loadState(d.kv, d.plan, d.mode);
     const paused = Boolean(await d.kv.get(PAUSE_KEY));
+    const t = new Tick(d, state, now, lease, paused);
     try {
-      await new Tick(d, state, now, lease, paused).run();
+      try {
+        await t.run();
+      } catch (e) {
+        if (!(e instanceof Paused)) throw e;
+        await t.whilePaused();
+      }
     } catch (e) {
       if (!(e instanceof Halt) && !(e instanceof Yield)) throw e;
     }

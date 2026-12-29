@@ -44,6 +44,8 @@ class FakeToss {
   buyFill: number | "all" = "all";
   blocked = false;
   dropNextOrderResponse = false;
+  loseNextOrderRequest = false;
+  dropNextOcoResponse = false;
   orders = new Map<string, any>();
   ocos = new Map<string, any>();
   keys = new Map<string, string>();
@@ -91,12 +93,18 @@ class FakeToss {
     if (path === "/api/v1/sellable-quantity") return ok({ sellableQuantity: String(this.held()) });
 
     if (path === "/api/v1/orders" && method === "GET") {
-      return ok({ orders: [...this.orders.values()].filter((o) => o.open).map((o) => ({ orderId: o.id })) });
+      const open = u.searchParams.get("status") === "OPEN";
+      const orders = [...this.orders.values()].filter((o) => o.open === open).map((o) => ({ ...o.body, orderId: o.id, orderedAt: iso(o.orderedAt ?? this.now) }));
+      return ok({ orders, hasNext: false, nextCursor: null });
     }
     if (path === "/api/v1/orders" && method === "POST") {
       assert.match(body.clientOrderId, /^[a-zA-Z0-9\-_]{1,36}$/);
       const known = this.keys.get(body.clientOrderId);
       if (known) return ok({ orderId: known, clientOrderId: body.clientOrderId });
+      if (this.loseNextOrderRequest) {
+        this.loseNextOrderRequest = false;
+        throw new TypeError("socket hang up");
+      }
       if (body.side === "SELL" && this.refuseSells > 0) {
         this.refuseSells--;
         return err(422, "order-refused");
@@ -109,7 +117,7 @@ class FakeToss {
       }
       const filled = body.side === "BUY" && this.buyFill !== "all" ? this.buyFill : qty;
       const id = `o${++this.seq}`;
-      this.orders.set(id, { id, side: body.side, qty, filled, avg: this.price, open: filled < qty, body });
+      this.orders.set(id, { id, side: body.side, qty, filled, avg: this.price, open: filled < qty, body, orderedAt: this.now });
       this.keys.set(body.clientOrderId, id);
       if (this.dropNow()) throw new TypeError("socket hang up");
       return ok({ orderId: id, clientOrderId: body.clientOrderId });
@@ -135,6 +143,10 @@ class FakeToss {
       const id = `k${++this.seq}`;
       this.ocos.set(id, { id, body, status: "WATCHING", triggered: null });
       this.keys.set(body.clientOrderId, id);
+      if (this.dropNextOcoResponse) {
+        this.dropNextOcoResponse = false;
+        throw new TypeError("socket hang up");
+      }
       return ok({ conditionalOrderId: id });
     }
     const cm = path.match(/^\/api\/v1\/conditional-orders\/([^/]+)$/);
@@ -417,4 +429,69 @@ test("a filled sell clears earlier sell failures", async () => {
   const s = await h.at(D2, "09:02");
   assert.equal(remaining(s), 3);
   assert.equal(s.sellFailures, 0);
+});
+
+test("a lost buy response is found while paused and then cancelled", async () => {
+  const h = harness();
+  h.toss.buyFill = 2;
+  h.toss.dropNextOrderResponse = true;
+  await assert.rejects(h.at(D1, "19:50"));
+  await h.kv.put(PAUSE_KEY, { at: 0, reason: "" });
+  const posts = () => h.toss.calls.filter((c) => c === "POST /api/v1/orders").length;
+  const s = await h.at(D1, "19:51");
+  assert.equal(posts(), 1, "no resend while paused");
+  assert.equal(s.phase, "holding");
+  assert.equal(h.toss.list("BUY")[0].open, false);
+  assert.equal([...h.toss.ocos.values()][0].body.quantity, "2");
+});
+
+test("an order that never arrived is not created while paused", async () => {
+  const h = harness();
+  h.toss.loseNextOrderRequest = true;
+  await assert.rejects(h.at(D1, "19:50"));
+  await h.kv.put(PAUSE_KEY, { at: 0, reason: "" });
+  assert.equal((await h.at(D1, "19:51")).phase, "buying");
+  assert.equal((await h.at(D1, "19:59")).phase, "halted");
+  assert.equal(h.toss.orders.size, 0);
+});
+
+test("a lost OCO response is recovered while paused", async () => {
+  const h = harness();
+  h.toss.dropNextOcoResponse = true;
+  await assert.rejects(h.at(D1, "19:50"));
+  await h.kv.put(PAUSE_KEY, { at: 0, reason: "" });
+  const s = await h.at(D1, "19:51");
+  assert.equal(s.phase, "holding");
+  assert.ok(s.oco?.id);
+  assert.equal(h.toss.ocos.size, 1);
+});
+
+test("a pause just before a sell is honored and restores the OCO", async () => {
+  const h = harness();
+  await h.at(D1, "19:50");
+  h.toss.onCall = async (path) => {
+    if (path === "/api/v1/sellable-quantity") await h.kv.put(PAUSE_KEY, { at: 0, reason: "" });
+  };
+  const s = await h.at(D2, "09:00", 475_000);
+  assert.equal(h.toss.list("SELL").length, 0);
+  assert.equal(s.openingChecked, false);
+  assert.equal([...h.toss.ocos.values()][0].body.quantity, "6");
+  h.toss.onCall = undefined;
+  await h.kv.delete(PAUSE_KEY);
+  assert.equal(remaining(await h.at(D2, "09:01")), 3);
+});
+
+test("a pause mid-tick leaves a working exit order alone", async () => {
+  const h = harness();
+  const s = await h.at(D1, "19:50");
+  const oco = h.toss.ocos.get(s.oco!.id!);
+  h.toss.orders.set("fired", { id: "fired", side: "SELL", qty: 6, filled: 2, avg: 460_500, open: true });
+  Object.assign(oco, { status: "ORDERED", triggered: "fired" });
+  await h.at(D2, "09:00", 450_000);
+  h.toss.onCall = async (path) => {
+    if (path === "/api/v1/prices") await h.kv.put(PAUSE_KEY, { at: 0, reason: "" });
+  };
+  await h.at(D2, "09:01");
+  assert.equal(h.toss.orders.get("fired").open, true);
+  assert.equal(h.toss.list("SELL").length, 1);
 });
