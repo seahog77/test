@@ -36,6 +36,9 @@ class FakeToss {
   now = kstMs(D1, "15:40");
   price = 470_000;
   quoteAt: number | undefined;
+  noQuoteTime = false;
+  refuseSells = 0;
+  onCall: ((path: string) => Promise<void>) | undefined;
   cash = 10_000_000;
   preexisting = 10; // Shares the user held before the bot.
   buyFill: number | "all" = "all";
@@ -59,6 +62,7 @@ class FakeToss {
     assert.equal(u.origin, "https://openapi.tossinvest.com");
     const method = init.method!;
     const path = u.pathname;
+    await this.onCall?.(path);
     const headers = init.headers as Record<string, string>;
     this.calls.push(`${method} ${path}`);
     const ok = (result: unknown) => Response.json({ result });
@@ -73,7 +77,8 @@ class FakeToss {
     const body = typeof init.body === "string" && init.body ? JSON.parse(init.body) : undefined;
     const iso = (ms: number) => new Date(ms).toISOString();
 
-    if (path === "/api/v1/prices") return ok([{ symbol: "006400", lastPrice: String(this.price), timestamp: iso(this.quoteAt ?? this.now) }]);
+    if (path === "/api/v1/prices") return ok([{ symbol: "006400", lastPrice: String(this.price), timestamp: this.noQuoteTime ? null : iso(this.quoteAt ?? this.now) }]);
+    if (path === "/api/v1/trades") return ok([{ price: String(this.price), volume: "1", timestamp: iso(this.now), currency: "KRW" }]);
     if (path === "/api/v1/orderbook") return ok({ asks: [{ price: String(this.price + 500), volume: "10" }, { price: String(this.price), volume: "3" }], bids: [] });
     if (path === "/api/v1/market-calendar/KR") {
       const d = u.searchParams.get("date")!;
@@ -92,6 +97,10 @@ class FakeToss {
       assert.match(body.clientOrderId, /^[a-zA-Z0-9\-_]{1,36}$/);
       const known = this.keys.get(body.clientOrderId);
       if (known) return ok({ orderId: known, clientOrderId: body.clientOrderId });
+      if (body.side === "SELL" && this.refuseSells > 0) {
+        this.refuseSells--;
+        return err(422, "order-refused");
+      }
       const qty = Number(body.quantity);
       if (body.orderType === "LIMIT") assert.equal(Number(body.price) % tickSize(Number(body.price)), 0);
       else assert.equal(body.price, undefined);
@@ -353,4 +362,59 @@ test("egress IP check reports new addresses once", async () => {
   await checkEgressIps(kv, BASELINE_IPS, notify, feed([...file, "1.2.3.4"]));
   assert.equal(log.length, 1);
   assert.match(log[0], /1\.2\.3\.4/);
+});
+
+test("pausing during a buy cancels the rest and protects the fill", async () => {
+  const h = harness();
+  h.toss.buyFill = 4;
+  await h.at(D1, "19:50");
+  await h.kv.put(PAUSE_KEY, { at: 0, reason: "" });
+  const s = await h.at(D1, "19:51");
+  assert.equal(s.phase, "holding");
+  assert.equal(remaining(s), 4);
+  assert.equal(h.toss.list("BUY")[0].open, false);
+  assert.equal([...h.toss.ocos.values()][0].body.quantity, "4");
+  await h.at(D2, "11:30", 450_000);
+  assert.equal(h.toss.list("SELL").length, 0);
+});
+
+test("a pause that lands mid-tick stops the buy before it is sent", async () => {
+  const h = harness();
+  h.toss.onCall = async (path) => {
+    if (path === "/api/v1/buying-power") await h.kv.put(PAUSE_KEY, { at: 0, reason: "" });
+  };
+  assert.equal((await h.at(D1, "19:50")).phase, "watching");
+  assert.equal(h.toss.orders.size, 0);
+});
+
+test("a slow tick keeps its lease, and a tick that lost it sends nothing", async () => {
+  const h = harness();
+  h.toss.onCall = async (path) => {
+    h.toss.now += 100_000;
+    if (path === "/api/v1/buying-power") {
+      const lease = (await h.kv.get("jongbae:lease")) as { until: number };
+      assert.ok(lease.until > h.toss.now, "lease was renewed");
+      await h.kv.put("jongbae:lease", { owner: "other", until: h.toss.now + 60_000 });
+    }
+  };
+  await h.at(D1, "19:50");
+  assert.equal(h.toss.orders.size, 0);
+  assert.equal((await h.state()).phase, "watching");
+});
+
+test("entry works when the quote has no timestamp", async () => {
+  const h = harness();
+  h.toss.noQuoteTime = true;
+  assert.equal((await h.at(D1, "19:50")).phase, "holding");
+});
+
+test("a filled sell clears earlier sell failures", async () => {
+  const h = harness();
+  await h.at(D1, "19:50");
+  h.toss.refuseSells = 2;
+  await h.at(D2, "09:00", 475_000);
+  assert.equal((await h.at(D2, "09:01")).sellFailures, 2);
+  const s = await h.at(D2, "09:02");
+  assert.equal(remaining(s), 3);
+  assert.equal(s.sellFailures, 0);
 });

@@ -16,6 +16,8 @@ export type Tracked = {
   avgPrice: number;
   open: boolean;
   status: string;
+  /** The bot asked to cancel this order itself. */
+  cancelRequested?: boolean;
 };
 
 type Oco = { req: OcoRequest; id: string | null; sentAt: number };
@@ -101,6 +103,62 @@ export function remaining(state: State): number {
 }
 
 class Halt extends Error {}
+/** Another tick owns the lease, or trading was paused mid-tick. */
+class Yield extends Error {}
+
+const LEASE_MS = 180_000;
+type LeaseValue = { until: number; owner: string };
+
+class Lease {
+  private constructor(
+    private readonly kv: HostKvApi,
+    private readonly clock: () => number,
+    private readonly owner: string,
+  ) {}
+
+  static async acquire(kv: HostKvApi, clock: () => number): Promise<Lease | null> {
+    const now = clock();
+    const held = (await kv.get(LEASE_KEY)) as LeaseValue | undefined;
+    if (held && held.until > now) return null;
+    const lease = new Lease(kv, clock, `${now}-${Math.random().toString(36).slice(2)}`);
+    await lease.write();
+    return (await lease.held()) ? lease : null;
+  }
+
+  private write() {
+    return this.kv.put(LEASE_KEY, { owner: this.owner, until: this.clock() + LEASE_MS });
+  }
+
+  private async held() {
+    const held = (await this.kv.get(LEASE_KEY)) as LeaseValue | undefined;
+    return held?.owner === this.owner && held.until > this.clock();
+  }
+
+  /** Extend the lease, or give up if it lapsed or moved to another tick. */
+  async renew() {
+    if (!(await this.held())) throw new Yield();
+    await this.write();
+  }
+
+  async release() {
+    const held = (await this.kv.get(LEASE_KEY)) as LeaseValue | undefined;
+    if (held?.owner === this.owner) await this.kv.delete(LEASE_KEY);
+  }
+}
+
+/** Renew the lease before every broker call. */
+function guarded(broker: Broker, lease: Lease): Broker {
+  return new Proxy(broker, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== "function") return value;
+      return async (...args: unknown[]) => {
+        await lease.renew();
+        return value.apply(target, args);
+      };
+    },
+  });
+}
 
 class Tick {
   private readonly broker: Broker;
@@ -110,8 +168,10 @@ class Tick {
     private readonly d: Deps,
     readonly s: State,
     private readonly now: number,
+    private readonly lease: Lease,
+    private readonly paused: boolean,
   ) {
-    this.broker = d.brokerFor(s.mode);
+    this.broker = guarded(d.brokerFor(s.mode), lease);
     this.id = planId(d.plan);
   }
 
@@ -119,8 +179,14 @@ class Tick {
     return this.d.plan;
   }
 
-  private save() {
-    return this.d.kv.put(stateKey(this.plan), this.s as any);
+  private async save() {
+    await this.lease.renew();
+    await this.d.kv.put(stateKey(this.plan), this.s as any);
+  }
+
+  /** Stop a normal tick that the user paused while it ran. */
+  private async checkPause() {
+    if (!this.paused && (await this.d.kv.get(PAUSE_KEY))) throw new Yield();
   }
 
   private async log(text: string) {
@@ -160,6 +226,7 @@ class Tick {
   async run() {
     const { date } = kst(this.now);
     if (this.s.phase === "done" || this.s.phase === "halted") return;
+    if (this.paused) return this.whilePaused();
 
     if (this.s.phase === "watching") {
       if (date < this.plan.entryDate) return;
@@ -171,6 +238,21 @@ class Tick {
     }
     if (this.s.phase === "buying") return this.settleBuy();
     return this.manage();
+  }
+
+  /** While paused, only wind down orders that were already sent. */
+  private async whilePaused() {
+    const unknown = this.s.orders.find((o) => o.open && !o.orderId);
+    if (unknown || (this.s.oco && !this.s.oco.id)) {
+      await this.halt("중지 전에 보낸 주문의 접수 여부를 알 수 없습니다.");
+    }
+    if (this.s.phase === "buying") return this.settleBuy();
+    if (this.s.phase !== "holding") return;
+    for (const o of this.s.orders.filter((o) => o.side === "SELL" && o.open)) await this.sync(o);
+    const untouched = !this.s.orders.some((o) => o.side === "SELL");
+    if (untouched && !this.s.oco && this.s.ocoFailures < 3 && kst(this.now).date < this.s.exitDate!) {
+      await this.armOco((await this.quote()).price);
+    }
   }
 
   // ---- entry ----
@@ -207,6 +289,7 @@ class Tick {
     const quantity = Math.floor(budget / price);
     if (quantity < 1) return this.finish(`매수 가능 금액 ${won(cash)}이 부족해 매수하지 않습니다.`);
 
+    await this.checkPause();
     this.s.exitDate = cal.next.date;
     this.s.phase = "buying";
     const order = await this.place("entry", { side: "BUY", orderType: "LIMIT", quantity, price });
@@ -221,7 +304,7 @@ class Tick {
     if (!(await this.sync(order))) return;
 
     const cancelAt = kstMs(this.plan.entryDate, RULES.cancelBuyAt);
-    if (order.open && this.now >= cancelAt) await this.cancel(order);
+    if (order.open && (this.paused || this.now >= cancelAt)) await this.cancel(order);
     if (order.open) return;
 
     if (order.filled === 0) return this.finish("매수 주문이 체결되지 않아 종료합니다.");
@@ -285,6 +368,7 @@ class Tick {
       if (late || this.now - order.sentAt > RESEND_WINDOW_MS) {
         await this.halt(`${LABEL[order.reason]} 주문의 접수 여부를 알 수 없습니다.`);
       }
+      await this.checkPause();
       try {
         order.orderId = await this.broker.createOrder(order.req!);
         await this.log(`${LABEL[order.reason]} 주문 접수를 확인했습니다.`);
@@ -301,7 +385,10 @@ class Tick {
       throw e;
     }
     Object.assign(order, view);
-    if (!order.open && order.side === "SELL" && order.filled === 0 && order.reason !== "oco") this.s.sellFailures++;
+    if (!order.open && order.side === "SELL") {
+      if (order.filled > 0) this.s.sellFailures = 0;
+      else if (order.reason !== "oco" && !order.cancelRequested) this.s.sellFailures++;
+    }
     await this.save();
     if (!order.open && order.side === "SELL" && order.filled > 0) {
       const pnl = (order.avgPrice - this.s.entryPrice!) * order.filled;
@@ -312,6 +399,8 @@ class Tick {
 
   private async cancel(order: Tracked) {
     if (!order.open || !order.orderId) return;
+    order.cancelRequested = true;
+    await this.save();
     try {
       await this.broker.cancelOrder(order.orderId);
     } catch (e) {
@@ -522,6 +611,7 @@ class Tick {
   }
 
   private async sell(reason: Reason, wanted: number): Promise<boolean> {
+    await this.checkPause();
     if (this.s.sellFailures >= RULES.maxSellFailures) await this.halt("매도 주문이 계속 실패했습니다.");
     if (!(await this.disarmOco())) return false;
 
@@ -557,23 +647,21 @@ class Tick {
 }
 
 export async function tick(d: Deps): Promise<State | null> {
-  const now = (d.now ?? Date.now)();
-  if (await d.kv.get(PAUSE_KEY)) return null;
+  const clock = d.now ?? Date.now;
+  const now = clock();
+  const lease = await Lease.acquire(d.kv, clock);
+  if (!lease) return null;
 
-  const lease = (await d.kv.get(LEASE_KEY)) as { until: number; owner: string } | undefined;
-  if (lease && lease.until > now) return null;
-  const owner = `${now}-${Math.random().toString(36).slice(2)}`;
-  await d.kv.put(LEASE_KEY, { owner, until: now + 180_000 });
-  if (((await d.kv.get(LEASE_KEY)) as { owner: string } | undefined)?.owner !== owner) return null;
-
-  const state = await loadState(d.kv, d.plan, d.mode);
   try {
-    await new Tick(d, state, now).run();
-  } catch (e) {
-    if (!(e instanceof Halt)) throw e;
+    const state = await loadState(d.kv, d.plan, d.mode);
+    const paused = Boolean(await d.kv.get(PAUSE_KEY));
+    try {
+      await new Tick(d, state, now, lease, paused).run();
+    } catch (e) {
+      if (!(e instanceof Halt) && !(e instanceof Yield)) throw e;
+    }
+    return state;
   } finally {
-    const held = (await d.kv.get(LEASE_KEY)) as { owner: string } | undefined;
-    if (held?.owner === owner) await d.kv.delete(LEASE_KEY);
+    await lease.release();
   }
-  return state;
 }

@@ -250,7 +250,11 @@ export class TossBroker implements Broker {
     const row = rows?.find((r: any) => r.symbol === symbol);
     const price = Number(row?.lastPrice);
     if (!(price > 0)) throw new TossError(0, "bad-response", "no price");
-    return { price, at: row.timestamp ? Date.parse(row.timestamp) : null };
+    if (row.timestamp) return { price, at: Date.parse(row.timestamp) };
+    // Without a timestamp, date the quote by the latest trade.
+    const trades = (await this.request("GET", `/api/v1/trades?symbol=${symbol}&count=1`)) ?? [];
+    const last = trades[0]?.timestamp;
+    return { price, at: last ? Date.parse(last) : null };
   }
 
   async bestAsk(symbol: string): Promise<number | null> {
