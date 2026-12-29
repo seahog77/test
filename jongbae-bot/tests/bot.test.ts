@@ -31,6 +31,10 @@ function day(date: string) {
   };
 }
 
+function statusOf(o: any): string {
+  return o.status ?? (o.filled === o.qty ? "FILLED" : o.filled ? "PARTIAL_FILLED" : o.open ? "PENDING" : "CANCELED");
+}
+
 /** In-memory stand-in for the Toss Open API, shaped like the official spec. */
 class FakeToss {
   now = kstMs(D1, "15:40");
@@ -94,7 +98,13 @@ class FakeToss {
 
     if (path === "/api/v1/orders" && method === "GET") {
       const open = u.searchParams.get("status") === "OPEN";
-      const orders = [...this.orders.values()].filter((o) => o.open === open).map((o) => ({ ...o.body, orderId: o.id, orderedAt: iso(o.orderedAt ?? this.now) }));
+      const orders = [...this.orders.values()].filter((o) => o.open === open).map((o) => ({
+        ...o.body,
+        orderId: o.id,
+        status: statusOf(o),
+        execution: { filledQuantity: String(o.filled) },
+        orderedAt: iso(o.orderedAt ?? this.now),
+      }));
       return ok({ orders, hasNext: false, nextCursor: null });
     }
     if (path === "/api/v1/orders" && method === "POST") {
@@ -130,8 +140,7 @@ class FakeToss {
         o.canceled = true;
         return ok({ orderId: `c${o.id}` });
       }
-      const status = o.filled === o.qty ? "FILLED" : o.filled ? "PARTIAL_FILLED" : o.open ? "PENDING" : "CANCELED";
-      return ok({ orderId: o.id, symbol: "006400", status, execution: { filledQuantity: String(o.filled), averageFilledPrice: o.filled ? String(o.avg) : null } });
+      return ok({ orderId: o.id, symbol: "006400", status: statusOf(o), execution: { filledQuantity: String(o.filled), averageFilledPrice: o.filled ? String(o.avg) : null } });
     }
 
     if (path === "/api/v1/conditional-orders" && method === "POST") {
@@ -494,4 +503,59 @@ test("a pause mid-tick leaves a working exit order alone", async () => {
   await h.at(D2, "09:01");
   assert.equal(h.toss.orders.get("fired").open, true);
   assert.equal(h.toss.list("SELL").length, 1);
+});
+
+test("pausing after an OCO fired protects the shares left over", async () => {
+  const h = harness();
+  const s = await h.at(D1, "19:50");
+  const oco = h.toss.ocos.get(s.oco!.id!);
+  h.toss.orders.set("fired", { id: "fired", side: "SELL", qty: 6, filled: 2, avg: 460_500, open: false });
+  Object.assign(oco, { status: "COMPLETED", triggered: "fired" });
+  h.toss.onCall = async (path) => {
+    if (path === "/api/v1/orders/fired") await h.kv.put(PAUSE_KEY, { at: 0, reason: "" });
+  };
+  await h.at(D2, "09:00", 455_000);
+  h.toss.onCall = undefined;
+  assert.equal((await h.state()).oco, null, "no OCO while the price is below the stop");
+  const paused = await h.at(D2, "09:05", 470_000);
+  assert.ok(paused.oco?.id);
+  assert.equal(h.toss.ocos.get(paused.oco.id).body.quantity, "4");
+  assert.equal(h.toss.list("SELL").length, 1);
+
+  await h.kv.delete(PAUSE_KEY);
+  await h.at(D2, "09:06");
+  assert.equal(h.toss.ocos.has(paused.oco.id), false);
+  assert.deepEqual(h.toss.list("SELL").map((o) => o.qty), [6, 4]);
+});
+
+test("paused recovery skips unfilled rejected orders", async () => {
+  const h = harness();
+  await h.at(D1, "19:50");
+  h.toss.refuseSells = 1;
+  await h.at(D2, "09:00", 475_000);
+  const body = { symbol: "006400", side: "SELL", orderType: "MARKET", timeInForce: "DAY", quantity: "3" };
+  h.toss.orders.set("rejected", { id: "rejected", side: "SELL", qty: 3, filled: 0, avg: 0, open: false, status: "REJECTED", body, orderedAt: h.toss.now });
+  h.toss.orders.set("aux", { id: "aux", side: "SELL", qty: 3, filled: 0, avg: 0, open: false, status: "CANCEL_REJECTED", body, orderedAt: h.toss.now });
+  h.toss.dropNextOrderResponse = true;
+  await assert.rejects(h.at(D2, "09:01"), TossError);
+  await h.kv.put(PAUSE_KEY, { at: 0, reason: "" });
+  const s = await h.at(D2, "09:02");
+  const gap = s.orders.filter((o) => o.reason === "gap").at(-1)!;
+  assert.equal(s.phase, "holding");
+  assert.match(gap.orderId!, /^o\d+$/);
+  assert.equal(remaining(s), 3);
+  assert.equal(h.toss.ocos.get(s.oco!.id!).body.quantity, "3");
+});
+
+test("a lone rejected match is not taken as the unknown order", async () => {
+  const h = harness();
+  await h.at(D1, "19:50");
+  h.toss.loseNextOrderRequest = true;
+  await assert.rejects(h.at(D2, "09:00", 475_000), TossError);
+  const body = { symbol: "006400", side: "SELL", orderType: "MARKET", timeInForce: "DAY", quantity: "3" };
+  h.toss.orders.set("rejected", { id: "rejected", side: "SELL", qty: 3, filled: 0, avg: 0, open: false, status: "REJECTED", body, orderedAt: h.toss.now });
+  await h.kv.put(PAUSE_KEY, { at: 0, reason: "" });
+  const s = await h.at(D2, "09:01");
+  assert.equal(s.orders.at(-1)!.orderId, null);
+  assert.equal((await h.at(D2, "09:09")).phase, "halted");
 });

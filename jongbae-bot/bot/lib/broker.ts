@@ -87,6 +87,8 @@ export function assertOrder(req: OrderRequest): void {
 
 const OPEN = new Set(["PENDING", "PENDING_CANCEL", "PENDING_REPLACE", "PARTIAL_FILLED"]);
 const CLOSED = new Set(["FILLED", "CANCELED", "REJECTED"]);
+/** Separate records Toss creates for a refused cancel or replace. */
+const AUXILIARY = new Set(["CANCEL_REJECTED", "REPLACE_REJECTED"]);
 
 const BASE_URL = "https://openapi.tossinvest.com";
 const TOKEN_KEY = "jongbae:toss-token";
@@ -306,6 +308,9 @@ export class TossBroker implements Broker {
         const page = await this.request("GET", `/api/v1/orders?${q}`, { account: true });
         for (const o of page.orders ?? []) {
           const at = Date.parse(o.orderedAt);
+          // An unfilled rejection may be left over from an earlier refused attempt.
+          if (AUXILIARY.has(o.status)) continue;
+          if (o.status === "REJECTED" && !(Number(o.execution?.filledQuantity ?? 0) > 0)) continue;
           if (
             o.side === req.side &&
             o.orderType === req.orderType &&

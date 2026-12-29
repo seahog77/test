@@ -455,6 +455,8 @@ class Tick {
     const sl = this.s.stopLoss!;
     if (this.s.oco || quantity <= 0 || !(tp > price && price > sl)) return;
     if (this.s.ocoFailures >= 3) return;
+    // Once an OCO has fired the bot sells the rest itself, unless it is paused.
+    if (!this.paused && this.s.orders.some((o) => o.reason === "oco")) return;
 
     const key = `jb-${this.id}-oco${this.s.ocoCount++}`;
     const oco: Oco = {
@@ -531,7 +533,6 @@ class Tick {
       };
       this.s.orders.push(leg);
       this.s.oco = null;
-      this.s.ocoFailures = 3;
       await this.log("조건주문이 발동했습니다.");
       await this.sync(leg);
       return true;
