@@ -1,0 +1,20 @@
+{
+  "name": "jongbae-bot",
+  "private": true,
+  "type": "module",
+  "description": "agent project: jongbae-bot",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "dev": "agent-sdk dev",
+    "test": "node --import tsx --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@grok/agent-sdk": "^0.8.8",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "tsx": "^4.23.16",
+    "typescript": "6.0.3"
+  }
+}
